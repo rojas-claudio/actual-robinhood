@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Sync the total value of a Robinhood portfolio into an Actual Budget off-budget account.
+
+Each run:
+  1. Logs into Robinhood and reads the current portfolio value
+     (stocks + options + cash, plus crypto if enabled).
+  2. Opens the Actual budget and finds (or creates) an off-budget tracking account.
+  3. Posts one "market value adjustment" transaction for the difference between
+     Robinhood's value and the account's current balance in Actual.
+
+Run it on a schedule (cron/launchd) to build up a net worth history in Actual.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import logging
+import os
+import sys
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+import pyotp
+import robin_stocks.robinhood as rh
+from actual import Actual
+from actual.queries import create_account, create_transaction, get_account
+from dotenv import load_dotenv
+
+log = logging.getLogger("actual-robinhood")
+CENT = Decimal("0.01")
+
+
+def env(name: str, default: str | None = None, required: bool = False) -> str | None:
+    value = os.getenv(name, default)
+    if required and not value:
+        sys.exit(f"Missing required environment variable: {name}")
+    return value
+
+
+def to_money(value) -> Decimal:
+    return Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+# --------------------------------------------------------------------------- Robinhood
+
+
+def robinhood_login() -> None:
+    username = env("RH_USERNAME", required=True)
+    password = env("RH_PASSWORD", required=True)
+    totp_secret = env("RH_TOTP_SECRET")
+    session_dir = Path(env("RH_SESSION_DIR", str(Path(__file__).parent / ".session")))
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    mfa_code = pyotp.TOTP(totp_secret).now() if totp_secret else None
+    # store_session=True caches the token in a pickle, so later runs skip MFA / device approval.
+    result = rh.login(
+        username=username,
+        password=password,
+        mfa_code=mfa_code,
+        store_session=True,
+        pickle_path=str(session_dir),
+        expiresIn=60 * 60 * 24 * 7,
+    )
+    if not result or "access_token" not in result:
+        sys.exit(f"Robinhood login failed: {result!r}")
+
+
+def robinhood_value(include_crypto: bool) -> tuple[Decimal, dict[str, Decimal]]:
+    """Return (total, breakdown) of the portfolio's current market value in USD."""
+    account_number = env("RH_ACCOUNT_NUMBER")
+    profile = rh.load_portfolio_profile(account_number=account_number)
+    if not profile:
+        raise RuntimeError("Could not load Robinhood portfolio profile")
+
+    # `equity` = stocks + options + cash. During extended hours Robinhood also
+    # reports `extended_hours_equity`, which reflects pre/after-market prices.
+    equity = profile.get("extended_hours_equity") or profile.get("equity")
+    breakdown = {"brokerage": to_money(equity)}
+
+    if include_crypto:
+        crypto_total = Decimal(0)
+        for pos in rh.get_crypto_positions() or []:
+            qty = Decimal(str(pos.get("quantity") or 0))
+            code = (pos.get("currency") or {}).get("code")
+            if qty <= 0 or not code or code == "USD":
+                continue
+            quote = rh.get_crypto_quote(code) or {}
+            price = Decimal(str(quote.get("mark_price") or 0))
+            crypto_total += qty * price
+        breakdown["crypto"] = to_money(crypto_total)
+
+    return sum(breakdown.values(), Decimal(0)), breakdown
+
+
+# ------------------------------------------------------------------------------ Actual
+
+
+def sync_to_actual(value: Decimal, breakdown: dict[str, Decimal], dry_run: bool) -> None:
+    account_name = env("ACTUAL_ACCOUNT", "Robinhood")
+    payee = env("ACTUAL_PAYEE", "Robinhood")
+    detail = ", ".join(f"{k} ${v:,.2f}" for k, v in breakdown.items())
+
+    with Actual(
+        base_url=env("ACTUAL_URL", required=True),
+        password=env("ACTUAL_PASSWORD", required=True),
+        file=env("ACTUAL_BUDGET", required=True),  # budget name or sync ID
+        encryption_password=env("ACTUAL_ENCRYPTION_PASSWORD") or None,
+        data_dir=env("ACTUAL_DATA_DIR") or None,
+    ) as actual:
+        account = get_account(actual.session, account_name)
+
+        if account is None:
+            log.info("Creating off-budget account %r with balance $%s", account_name, f"{value:,.2f}")
+            if dry_run:
+                return
+            create_account(actual.session, account_name, initial_balance=value, off_budget=True)
+            actual.commit()
+            return
+
+        if not account.offbudget:
+            log.warning("Account %r is ON budget; adjustments will affect your budget.", account_name)
+
+        current = to_money(account.balance)
+        diff = value - current
+        log.info("Actual balance $%s -> Robinhood $%s (diff %+.2f) [%s]",
+                 f"{current:,.2f}", f"{value:,.2f}", diff, detail)
+
+        if abs(diff) < CENT:
+            log.info("Already in sync; nothing to do.")
+            return
+        if dry_run:
+            log.info("Dry run: not writing adjustment.")
+            return
+
+        create_transaction(
+            actual.session,
+            date=dt.date.today(),
+            account=account,
+            payee=payee,
+            notes=f"Market value adjustment ({detail})",
+            amount=diff,
+            cleared=True,
+        )
+        actual.commit()
+        log.info("Posted adjustment of %+.2f", diff)
+
+
+# -------------------------------------------------------------------------------- main
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="read both sides but write nothing")
+    parser.add_argument("--env-file", default=str(Path(__file__).parent / ".env"))
+    args = parser.parse_args()
+
+    load_dotenv(args.env_file)
+    logging.basicConfig(
+        level=env("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    include_crypto = env("RH_INCLUDE_CRYPTO", "true").lower() in ("1", "true", "yes")
+
+    robinhood_login()
+    value, breakdown = robinhood_value(include_crypto)
+
+    log.info("Robinhood total: $%s", f"{value:,.2f}")
+    sync_to_actual(value, breakdown, args.dry_run)
+
+
+if __name__ == "__main__":
+    main()

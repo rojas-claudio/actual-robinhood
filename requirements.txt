@@ -1,0 +1,4 @@
+actualpy==0.23.0
+robin-stocks==3.4.0
+pyotp==2.12.4
+python-dotenv==1.2.4

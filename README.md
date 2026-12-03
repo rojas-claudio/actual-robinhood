@@ -1,0 +1,53 @@
+# actual-robinhood
+
+Tracks the total value of a Robinhood portfolio in an Actual Budget **off-budget** account.
+
+Each run reads the portfolio value from Robinhood (stocks + options + cash, plus crypto if enabled).
+It compares that value with the account balance in Actual and posts one cleared
+"Market value adjustment" transaction for the difference. Over time, Actual's net worth report
+builds up a history from these adjustments.
+
+## Setup
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env   # then fill it in
+chmod 600 .env
+```
+
+**First run: do this by hand.** Robinhood may ask you to approve a new device in the app
+or to enter an SMS code. After that, the session is cached in `.session/`.
+
+```sh
+.venv/bin/python sync.py --dry-run   # read both sides, write nothing
+.venv/bin/python sync.py             # create the account / post the adjustment
+```
+
+The first real run creates the off-budget account `Robinhood` with its starting balance.
+If an account with that name already exists, the script uses it instead.
+
+### Running unattended
+
+Set `RH_TOTP_SECRET` so the script can create its own 2FA codes when the cached session expires.
+To get the secret, turn on 2FA in Robinhood with an *authenticator app* and copy the setup key
+(the text code shown under the QR code). Without it, scheduled runs fail when the session
+expires, and you have to log in by hand again.
+
+## Schedule
+
+cron (once a day at 5:30pm, after the market closes):
+
+```cron
+30 17 * * 1-5  cd /path/to/actual-robinhood && .venv/bin/python sync.py >> sync.log 2>&1
+```
+
+## Notes
+
+- Robinhood has no official API for stock accounts. This uses the unofficial API through
+  [`robin_stocks`](https://github.com/jmfernandes/robin_stocks), which can break when
+  Robinhood changes its API.
+- The script only reads from Robinhood. It never places orders.
+- Each run posts at most one transaction, and posts none when the balances already match.
+  Running it more than once a day is safe.
+- If you edit the account by hand in Actual, the next run fixes the difference.

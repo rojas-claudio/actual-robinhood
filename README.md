@@ -2,9 +2,12 @@
 
 Tracks the total value of a Robinhood portfolio in an Actual Budget **off-budget** account.
 
-Each run reads the portfolio value from Robinhood (stocks + options + cash, plus crypto if enabled).
-It compares that value with the account balance in Actual and posts one cleared
-"Market value adjustment" transaction for the difference. Over time, Actual's net worth report
+Each run adds up the value of **every** Robinhood account on your login: individual, IRAs, joint
+and managed. Each account's value includes stocks, options and cash, net of any margin debt.
+Crypto is added too, unless you turn it off. The script compares the total with the account
+balance in Actual and posts one cleared "Market value adjustment" transaction for the difference.
+The transaction note lists each account's value. To include only some accounts, set `RH_ACCOUNT_NUMBER`
+to a comma-separated list. Over time, Actual's net worth report
 builds up a history from these adjustments.
 
 ## Setup

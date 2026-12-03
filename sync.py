@@ -116,17 +116,44 @@ def robinhood_login() -> None:
         sys.exit(f"Robinhood login failed: {result!r}")
 
 
-def robinhood_value(include_crypto: bool) -> tuple[Decimal, dict[str, Decimal]]:
-    """Return (total, breakdown) of the portfolio's current market value in USD."""
-    account_number = env("RH_ACCOUNT_NUMBER")
-    profile = rh.load_portfolio_profile(account_number=account_number)
-    if not profile:
-        raise RuntimeError("Could not load Robinhood portfolio profile")
+def robinhood_accounts() -> list[dict]:
+    """All brokerage accounts on the login: individual, IRAs, joint, managed, ..."""
+    accounts = rh.load_account_profile(dataType="pagination") or []
+    accounts = [a for a in accounts if isinstance(a, dict) and a.get("account_number")]
+    accounts = [a for a in accounts if not a.get("deactivated")]
 
-    # `equity` = stocks + options + cash. During extended hours Robinhood also
-    # reports `extended_hours_equity`, which reflects pre/after-market prices.
-    equity = profile.get("extended_hours_equity") or profile.get("equity")
-    breakdown = {"brokerage": to_money(equity)}
+    only = {n.strip() for n in (env("RH_ACCOUNT_NUMBER") or "").split(",") if n.strip()}
+    if only:
+        missing = only - {a["account_number"] for a in accounts}
+        if missing:
+            raise RuntimeError(f"RH_ACCOUNT_NUMBER not found on this login: {sorted(missing)}")
+        accounts = [a for a in accounts if a["account_number"] in only]
+
+    if not accounts:
+        raise RuntimeError("No active Robinhood accounts found")
+    return accounts
+
+
+def account_label(acct: dict) -> str:
+    kind = acct.get("brokerage_account_type") or acct.get("type") or "account"
+    return f"{kind} …{acct['account_number'][-4:]}"
+
+
+def robinhood_value(include_crypto: bool) -> tuple[Decimal, dict[str, Decimal]]:
+    """Return (total, breakdown) of the current market value of every account, in USD."""
+    breakdown: dict[str, Decimal] = {}
+
+    for acct in robinhood_accounts():
+        number = acct["account_number"]
+        profile = rh.load_portfolio_profile(account_number=number)
+        if not profile:
+            raise RuntimeError(f"Could not load portfolio for {account_label(acct)}")
+        # `equity` = stocks + options + cash, net of any margin debt. During extended
+        # hours Robinhood also reports `extended_hours_equity` (pre/after-market prices).
+        equity = profile.get("extended_hours_equity") or profile.get("equity")
+        if equity is None:
+            raise RuntimeError(f"No equity reported for {account_label(acct)}")
+        breakdown[account_label(acct)] = to_money(equity)
 
     if include_crypto:
         crypto_total = Decimal(0)

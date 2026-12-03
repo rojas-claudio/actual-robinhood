@@ -17,18 +17,68 @@ import argparse
 import datetime as dt
 import logging
 import os
+import socket
 import sys
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pyotp
 import robin_stocks.robinhood as rh
 from actual import Actual
 from actual.queries import create_account, create_transaction, get_account
 from dotenv import load_dotenv
+from robin_stocks.robinhood.globals import SESSION as RH_SESSION
 
 log = logging.getLogger("actual-robinhood")
 CENT = Decimal("0.01")
+
+# ------------------------------------------------------------------ network allowlist
+#
+# Every outbound connection in this process (requests, httpx, urllib, raw sockets via
+# socket.create_connection) resolves its hostname through socket.getaddrinfo. We wrap it
+# so only an explicit allowlist of hosts can be resolved; anything else raises before a
+# single packet is sent to it. The allowlist is switched per phase:
+#   - Robinhood phase: only *.robinhood.com  (the only place RH credentials can go)
+#   - Actual phase:    only the ACTUAL_URL host (RH credentials are wiped first)
+# A proxy from HTTP(S)_PROXY is also blocked, because its host is not on the list.
+
+ROBINHOOD_HOSTS = (".robinhood.com",)  # leading dot = that domain's subdomains only
+_allowed_hosts: tuple[str, ...] = ()
+_real_getaddrinfo = socket.getaddrinfo
+
+
+class BlockedHostError(PermissionError):
+    pass
+
+
+def _host_matches(host: str, patterns: tuple[str, ...]) -> bool:
+    host = host.rstrip(".").lower()
+    for allowed in patterns:
+        if allowed.startswith("."):
+            if host.endswith(allowed):
+                return True
+        elif host == allowed:
+            return True
+    return False
+
+
+def _guarded_getaddrinfo(host, *args, **kwargs):
+    name = host.decode() if isinstance(host, bytes) else str(host)
+    if not _host_matches(name, _allowed_hosts):
+        raise BlockedHostError(f"Blocked connection to {name!r}; allowed hosts: {_allowed_hosts}")
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+def allow_only(*hosts: str) -> None:
+    global _allowed_hosts
+    _allowed_hosts = tuple(h.lower() for h in hosts)
+    log.debug("Network allowlist: %s", _allowed_hosts)
+
+
+socket.getaddrinfo = _guarded_getaddrinfo  # active from import time; empty list = no network
+# Don't let robin_stocks pick up proxies or ~/.netrc credentials from the environment.
+RH_SESSION.trust_env = False
 
 
 def env(name: str, default: str | None = None, required: bool = False) -> str | None:
@@ -163,8 +213,21 @@ def main() -> None:
 
     include_crypto = env("RH_INCLUDE_CRYPTO", "true").lower() in ("1", "true", "yes")
 
+    actual_host = urlparse(env("ACTUAL_URL", required=True)).hostname
+    if not actual_host or _host_matches(actual_host, ROBINHOOD_HOSTS):
+        sys.exit(f"ACTUAL_URL host {actual_host!r} is invalid")
+
+    # Phase 1: Robinhood only.
+    allow_only(*ROBINHOOD_HOSTS)
     robinhood_login()
     value, breakdown = robinhood_value(include_crypto)
+
+    # Phase 2: drop Robinhood credentials and auth from memory, then allow only Actual.
+    for key in ("RH_USERNAME", "RH_PASSWORD", "RH_TOTP_SECRET"):
+        os.environ.pop(key, None)
+    RH_SESSION.headers.pop("Authorization", None)
+    RH_SESSION.close()
+    allow_only(actual_host)
 
     log.info("Robinhood total: $%s", f"{value:,.2f}")
     sync_to_actual(value, breakdown, args.dry_run)

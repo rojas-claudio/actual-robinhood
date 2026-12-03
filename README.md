@@ -42,6 +42,22 @@ cron (once a day at 5:30pm, after the market closes):
 30 17 * * 1-5  cd /path/to/actual-robinhood && .venv/bin/python sync.py >> sync.log 2>&1
 ```
 
+## Where your credentials go
+
+`sync.py` checks the hostname of every network connection the script makes. A
+connection to a host that isn't allowed fails before anything is sent. The run has two phases:
+
+1. **Robinhood phase:** only `*.robinhood.com` can be reached. Your Robinhood username, password
+   and 2FA codes are used only in this phase. They are sent in a single POST to
+   `https://api.robinhood.com/oauth2/token/`.
+2. **Actual phase:** the Robinhood credentials are removed from the environment and the
+   Robinhood login header is cleared. Then only the host in `ACTUAL_URL` is allowed.
+
+Before the first phase starts, no host is allowed. Proxy settings (`HTTP(S)_PROXY`) and `~/.netrc` are
+ignored for Robinhood. A proxy set in the environment is blocked in both phases.
+The cached `.session/` file holds only Robinhood's access token, refresh token and device token, never your
+password. DNS lookups for allowed hosts still go to your system's DNS resolver.
+
 ## Notes
 
 - Robinhood has no official API for stock accounts. This uses the unofficial API through
